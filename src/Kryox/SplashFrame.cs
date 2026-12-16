@@ -2,18 +2,14 @@
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
-using System.IO;
 using System.Linq;
-using System.Runtime.InteropServices;
 
 namespace Kryox;
 
 /// <summary>
-/// Static 1-bit boot splash — the only native-drawn frame. Every launch holds
-/// the packaged 1-bit K mark centered on the card for 10 seconds, then hands
-/// off to the WebView2 dashboard. If WebView2 ever fails to start, the splash
-/// remains on the panel (the firmware blanks ~0.5 s after the stream stops),
-/// so the panel never blanks.
+/// Static 1-bit boot splash. Every launch holds the packaged 1-bit K mark
+/// centered on the card for 10 seconds, then hands off to the native dashboard.
+/// Its RGB565 bytes are converted once at startup and reused without allocation.
 ///
 /// Pure #000/#fff in the dashboard's design language: rounded 1px border card,
 /// the user's pixel-K mark. Pre-rendered once at type load — zero allocations
@@ -27,25 +23,13 @@ public static class SplashFrame
     /// <summary>How long the K holds on every launch, before the dashboard takes over.</summary>
     public const int HoldDurationMs = 10_000;
 
-    private static readonly byte[] _rgb24;
+    private static readonly byte[] _rgb565;
 
-    /// <summary>Static ctor — explicit init order: assets render last.</summary>
-    static SplashFrame() => _rgb24 = BuildRgb24();
+    /// <summary>Static ctor — render and convert once, never in the stream loop.</summary>
+    static SplashFrame() => _rgb565 = ToRgb565(BuildRgb24());
 
-    /// <summary>The RGB24 splash buffer. Treat as read-only; it is reused forever.</summary>
-    public static byte[] Frame => _rgb24;
-
-    /// <summary>Panel-exact preview (scale× nearest-neighbor) for human inspection.</summary>
-    public static Bitmap PreviewBitmap(int scale = 3)
-    {
-        using var src = BufferToBitmap(_rgb24);
-        var big = new Bitmap(Width * scale, Height * scale, PixelFormat.Format24bppRgb);
-        using var g2 = Graphics.FromImage(big);
-        g2.InterpolationMode = InterpolationMode.NearestNeighbor;
-        g2.PixelOffsetMode = PixelOffsetMode.Half;
-        g2.DrawImage(src, new Rectangle(0, 0, big.Width, big.Height));
-        return big;
-    }
+    /// <summary>The cached panel-ready splash. Treat as read-only; it is reused forever.</summary>
+    public static byte[] Frame565 => _rgb565;
 
     // ------------------------------------------------------------ drawing
 
@@ -122,13 +106,18 @@ public static class SplashFrame
         return buf;
     }
 
-    /// <summary>Rebuilds a 1-bit panel buffer into a bitmap (for preview only).</summary>
-    private static Bitmap BufferToBitmap(byte[] buf)
+    private static byte[] ToRgb565(byte[] rgb24)
     {
-        var bmp = new Bitmap(Width, Height, PixelFormat.Format24bppRgb);
-        var data = bmp.LockBits(new Rectangle(0, 0, Width, Height), ImageLockMode.WriteOnly, PixelFormat.Format24bppRgb);
-        try { Marshal.Copy(buf, 0, data.Scan0, Math.Min(buf.Length, Height * data.Stride)); }
-        finally { bmp.UnlockBits(data); }
-        return bmp;
+        var rgb565 = new byte[Width * Height * 2];
+        int dst = 0;
+        for (int i = 0; i < rgb24.Length; i += 3)
+        {
+            ushort pixel = (ushort)(((rgb24[i] & 0xF8) << 8)
+                                  | ((rgb24[i + 1] & 0xFC) << 3)
+                                  | (rgb24[i + 2] >> 3));
+            rgb565[dst++] = (byte)pixel;
+            rgb565[dst++] = (byte)(pixel >> 8);
+        }
+        return rgb565;
     }
 }

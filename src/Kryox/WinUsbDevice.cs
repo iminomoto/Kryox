@@ -1,5 +1,4 @@
 using System;
-using System.ComponentModel;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
 
@@ -36,12 +35,9 @@ public sealed class WinUsbDevice : IDisposable
 
     private IntPtr _winUsbHandle;
     private SafeFileHandle? _deviceHandle;
-    private string? _devicePath;
+    private bool _overlapped;
 
     public bool IsOpen { get; private set; }
-    public bool IsOverlapped { get; private set; }
-    public string? DevicePath => _devicePath;
-    public string? LastError { get; private set; }
 
     #region P/Invoke
 
@@ -108,36 +104,6 @@ public sealed class WinUsbDevice : IDisposable
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern int WaitForSingleObject(SafeHandle hFile, int milliseconds);
 
-    // This layout matches winusb.h; we only need PipeType and PipeId which sit
-    // at fixed early offsets. Oversized (Size=48) so the native writer can't
-    // overflow regardless of ABI differences.
-    [StructLayout(LayoutKind.Sequential, Size = 48)]
-    private struct USB_PIPE_INFORMATION
-    {
-        public uint PipeType;   // UsbdPipeType: Control=0, Isochronous=1, Bulk=2, Interrupt=3
-        public byte PipeId;     // endpoint address
-    }
-
-    [DllImport("winusb.dll", SetLastError = true)]
-    private static extern bool WinUsb_QueryInterfaceSettings(IntPtr interfaceHandle, byte alternateInterfaceIndex, out USB_INTERFACE_DESCRIPTOR descriptor);
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct USB_INTERFACE_DESCRIPTOR
-    {
-        public byte bLength;
-        public byte bDescriptorType;
-        public byte bInterfaceNumber;
-        public byte bAlternateSetting;
-        public byte bNumEndpoints;
-        public byte bInterfaceClass;
-        public byte bInterfaceSubClass;
-        public byte bInterfaceProtocol;
-        public byte iInterface;
-    }
-
-    [DllImport("winusb.dll", SetLastError = true)]
-    private static extern bool WinUsb_QueryPipe(IntPtr interfaceHandle, byte alternateInterfaceIndex, byte pipeIndex, out USB_PIPE_INFORMATION pipeInformation);
-
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool GetOverlappedResult(SafeHandle hFile, ref OVERLAPPED lpOverlapped, out uint lpNumberOfBytesTransferred, bool bWait);
 
@@ -147,7 +113,7 @@ public sealed class WinUsbDevice : IDisposable
     /// Enumerates present WinUSB devices on the LM-Series interface GUID and
     /// returns the device path (e.g. "\\?\USB#VID_3633&PID_0026#...#{...}").
     /// </summary>
-    public static string? FindDevicePath(Guid interfaceGuid)
+    private static string? FindDevicePath(Guid interfaceGuid)
     {
         var ifaceData = new SP_DEVICE_INTERFACE_DATA();
         ifaceData.cbSize = Marshal.SizeOf(ifaceData);
@@ -205,12 +171,8 @@ public sealed class WinUsbDevice : IDisposable
     {
         try
         {
-            _devicePath = FindDevicePath(_guid);
-            if (_devicePath is null)
-            {
-                LastError = "enumerate: no LM-Series WinUSB interface present";
-                return false;
-            }
+            string? devicePath = FindDevicePath(_guid);
+            if (devicePath is null) return false;
 
             // WinUsb_Initialize is picky about how the handle was opened:
             // try the documented variants in order until one is accepted.
@@ -224,23 +186,22 @@ public sealed class WinUsbDevice : IDisposable
 
             foreach (var (share, flags) in attempts)
             {
-                _deviceHandle = CreateFileW(_devicePath, GENERIC_READ | GENERIC_WRITE, share, IntPtr.Zero, OPEN_EXISTING, flags, IntPtr.Zero);
+                _deviceHandle = CreateFileW(devicePath, GENERIC_READ | GENERIC_WRITE, share, IntPtr.Zero, OPEN_EXISTING, flags, IntPtr.Zero);
                 if (_deviceHandle.IsInvalid)
                 {
-                    LastError = $"CreateFile(share={share:X}, flags={flags:X}): {new Win32Exception(Marshal.GetLastWin32Error()).Message}";
-                    continue;
-                }
-
-                if (!WinUsb_Initialize(_deviceHandle, out _winUsbHandle))
-                {
-                    var err = new Win32Exception(Marshal.GetLastWin32Error());
-                    LastError = $"WinUsb_Initialize(share={share:X}, flags={flags:X}): {err.Message} (0x{err.NativeErrorCode:X8})";
                     _deviceHandle.Dispose();
                     _deviceHandle = null;
                     continue;
                 }
 
-                IsOverlapped = (flags & FILE_FLAG_OVERLAPPED) != 0;
+                if (!WinUsb_Initialize(_deviceHandle, out _winUsbHandle))
+                {
+                    _deviceHandle.Dispose();
+                    _deviceHandle = null;
+                    continue;
+                }
+
+                _overlapped = (flags & FILE_FLAG_OVERLAPPED) != 0;
 
                 // WinUSB arms device-idle detection by default, so Windows
                 // selectively suspends the panel during zen mode's silent gaps
@@ -252,16 +213,14 @@ public sealed class WinUsbDevice : IDisposable
                 uint idleDisabled = 0;
                 WinUsb_SetPowerPolicy(_winUsbHandle, DeviceIdleEnable, sizeof(uint), ref idleDisabled);
 
-                LastError = null;
                 IsOpen = true;
                 return true;
             }
 
             return false;
         }
-        catch (Exception ex)
+        catch
         {
-            LastError = ex.Message;
             Close();
             return false;
         }
@@ -283,34 +242,6 @@ public sealed class WinUsbDevice : IDisposable
         return true;
     }
 
-    /// <summary>Dump the interface + endpoint table to a log string (diagnostics).</summary>
-    public string DescribePipes()
-    {
-        if (!IsOpen) return "<not open>";
-
-        var sb = new System.Text.StringBuilder();
-        if (WinUsb_QueryInterfaceSettings(_winUsbHandle, 0, out var desc))
-        {
-            sb.AppendLine($"interface {desc.bInterfaceNumber} alt={desc.bAlternateSetting} class=0x{desc.bInterfaceClass:X2} endpoints={desc.bNumEndpoints}");
-            for (byte i = 0; i < desc.bNumEndpoints; i++)
-            {
-                if (!WinUsb_QueryPipe(_winUsbHandle, 0, i, out var pipe))
-                {
-                    sb.AppendLine($"  pipe[{i}]: <query failed 0x{Marshal.GetLastWin32Error():X}>");
-                    continue;
-                }
-                string type = pipe.PipeType switch { 0 => "control", 1 => "iso", 2 => "bulk", 3 => "interrupt", _ => pipe.PipeType.ToString() };
-                string dir = (pipe.PipeId & 0x80) != 0 ? "IN" : "OUT";
-                sb.AppendLine($"  pipe[{i}]: ep=0x{pipe.PipeId:X2} dir={dir} type={type}");
-            }
-        }
-        else
-        {
-            sb.Append($"<QueryInterfaceSettings failed 0x{Marshal.GetLastWin32Error():X}>");
-        }
-        return sb.ToString();
-    }
-
     /// <summary>Writes an arbitrary buffer to the bulk OUT pipe.</summary>
     public bool Write(byte pipeId, byte[] buffer, int length)
         => Write(pipeId, buffer, 0, length);
@@ -319,12 +250,12 @@ public sealed class WinUsbDevice : IDisposable
     {
         fixed (byte* p = buffer)
         {
-            if (!IsOverlapped)
+            if (!_overlapped)
                 return WinUsb_WritePipe(_winUsbHandle, pipeId, p + offset, (uint)count, out _, IntPtr.Zero);
 
             // Handle opened with FILE_FLAG_OVERLAPPED: every write must carry an
-            // OVERLAPPED structure. We serialize all writes (single 1 Hz sender),
-            // so one reusable stack struct is safe.
+            // OVERLAPPED structure. All writes are serialized on the stream
+            // thread, so one stack struct is safe.
             var ov = new OVERLAPPED();
             bool ok = WinUsb_WritePipe(_winUsbHandle, pipeId, p + offset, (uint)count, out _, (IntPtr)(void*)&ov);
 

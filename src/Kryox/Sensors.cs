@@ -5,9 +5,9 @@ using LibreHardwareMonitor.Hardware;
 namespace Kryox;
 
 /// <summary>
-/// Lightweight background system sensor: CPU temperature, GPU temperature and
-/// RAM load. CPU/GPU temperatures come from LibreHardwareMonitor (needs admin
-/// rights for the WinRing0 kernel driver), RAM load is a simple Win32 call.
+/// System sensor reader: CPU temperature, GPU temperature and RAM load.
+/// CPU/GPU temperatures come from LibreHardwareMonitor (needs admin rights
+/// for the WinRing0 kernel driver), RAM load is a simple Win32 call.
 /// </summary>
 public sealed class Sensors : IDisposable
 {
@@ -20,9 +20,6 @@ public sealed class Sensors : IDisposable
     /// <summary>Memory usage breakdown (GiB), for dashboards that show it.</summary>
     public double RamUsedGB { get; private set; }
     public double RamTotalGB { get; private set; }
-
-    public bool CpuSensorFound { get; private set; }
-    public bool GpuSensorFound { get; private set; }
 
     public Sensors()
     {
@@ -78,9 +75,6 @@ public sealed class Sensors : IDisposable
             RamTotalGB = 0;
             RamUsedGB = 0;
         }
-
-        CpuSensorFound = CpuTempC > 0;
-        GpuSensorFound = GpuTempC > 0;
 
         double Round(double v) => double.IsNaN(v) ? 0 : Math.Round(v, 1);
     }

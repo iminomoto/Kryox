@@ -17,9 +17,8 @@ namespace Kryox;
 ///                     + CRC-16/XMODEM over the payload, little-endian)
 ///   * The firmware expects frames continuously (DeepCreative streams every
 ///     ~300 ms); long gaps blank the panel. Kryox paces a 100 ms send-to-send
-///     period (~10 fps — the dashboard page is captured only ~4x/s, so nothing
-///     visible changes; pacing is plain Sleep and the system timer resolution
-///     is left untouched).
+///     period (~10 fps — the native dashboard renders only ~4x/s and caches its
+///     RGB565 frame, so repeated panel writes do no rendering or pixel conversion).
 /// </summary>
 public sealed class Lm360Display : IDisposable
 {
@@ -27,8 +26,8 @@ public sealed class Lm360Display : IDisposable
     public const int Height = 240;
 
     /// <summary>
-    /// Target send-to-send period (ms). 100 ~= 10 fps. The dashboard page is
-    /// captured only ~4x per second (values and tank motion change no faster),
+    /// Target send-to-send period (ms). 100 ~= 10 fps. The native dashboard
+    /// renders at most ~4x per second and caches its RGB565 frame,
     /// so the panel plays every distinct frame and nothing visible is lost
     /// versus a faster push. Pacing is pure Sleep: with the stock ~15.6 ms
     /// timer tick the effective rate sits at ~9-10 fps with tolerated jitter,
@@ -45,33 +44,14 @@ public sealed class Lm360Display : IDisposable
     private static readonly byte[] CmdBrightnessDown =
         [0xAA, 0x04, 0x00, 0x06, 0x03, 0x1D, 0x00, 0xE6, 0x0B];
 
-    private static readonly byte[] CmdZenToggle =
-        [0xAA, 0x04, 0x00, 0x03, 0x00, 0x00, 0x00, 0xDC, 0x9B];
-
     private static readonly int FrameBufferLen = Width * Height * 2; // RGB565: 153600 bytes
 
-    private readonly WinUsbDevice _usb;
-
-    /// <summary>Reused frame buffer (header + RGB565 payload) to keep GC quiet.</summary>
-    private readonly byte[] _framePacket = new byte[FrameHeader.Length + FrameBufferLen];
+    private readonly WinUsbDevice _usb = new();
 
     /// <summary>Anchored start of the previous send — phase-locked pacing reference.</summary>
     private long _sendPhase;
 
-    public Lm360Display(WinUsbDevice? preopenedDevice = null)
-    {
-        _usb = preopenedDevice ?? new WinUsbDevice();
-    }
-
     public bool IsConnected => _usb.IsOpen;
-
-    public string? DevicePath => _usb.DevicePath;
-
-    /// <summary>Human-readable reason of the last failed TryConnect (null when none).</summary>
-    public string? LastError => _usb.LastError;
-
-    /// <summary>Exposes the underlying USB device — diagnostics/tests only.</summary>
-    public WinUsbDevice GetDeviceForDiagnostics() => _usb;
 
     public bool TryConnect()
     {
@@ -88,15 +68,12 @@ public sealed class Lm360Display : IDisposable
 
     public void BrightnessDown() => _usb.Write(WinUsbDevice.BulkOutPipe, CmdBrightnessDown, CmdBrightnessDown.Length);
 
-    /// <summary>Toggles the screen off (zen) or back on.</summary>
-    public void ZenToggle() => _usb.Write(WinUsbDevice.BulkOutPipe, CmdZenToggle, CmdZenToggle.Length);
-
     /// <summary>
     /// CRC-16/XMODEM over the payload bytes (poly 0x1021, init 0x0000,
     /// MSB-first) — the general-command checksum, appended little-endian.
     /// See docs/PROTOCOL.md for the hand-verified reference pairs.
     /// </summary>
-    public static ushort Crc16Xmodem(ReadOnlySpan<byte> payload)
+    private static ushort Crc16Xmodem(ReadOnlySpan<byte> payload)
     {
         ushort crc = 0;
         foreach (byte b in payload)
@@ -111,7 +88,7 @@ public sealed class Lm360Display : IDisposable
     /// <summary>
     /// Sends a general command packet: AA + len(u16 LE) + payload + CRC16-LE.
     /// </summary>
-    public bool SendCommand(byte[] payload)
+    private bool SendCommand(byte[] payload)
     {
         var pkt = new byte[5 + payload.Length];
         pkt[0] = 0xAA;
@@ -137,36 +114,32 @@ public sealed class Lm360Display : IDisposable
     }
 
     /// <summary>
-    /// Sends an RGB24 (24 bpp, W x H, row-major, top-left origin) buffer as one
-    /// frame. <paramref name="rgb24"/> must be exactly W*H*3 bytes.
-    ///
-    /// Wire shape (live-verified with the real L122 module and libusb tracing):
-    /// the 13-byte header packet and the pixel data go out as TWO separate
-    /// bulk transfers — the firmware's per-transfer framing rejects the
-    /// fused single write.
+    /// Sends a cached RGB565 frame without pacing, so the caller can do
+    /// maintenance (e.g. sensor sampling) during the watchdog slack and then
+    /// call <see cref="WaitForNextFrame"/> with <paramref name="startTicks"/>.
+    /// <paramref name="rgb565"/> must be exactly W*H*2 bytes.
     /// </summary>
-    public bool SendRgbFrame(ReadOnlySpan<byte> rgb24)
+    public bool SendRgb565FrameUnpaced(byte[] rgb565, out long startTicks)
+    {
+        startTicks = Stopwatch.GetTimestamp();
+        if (rgb565.Length != FrameBufferLen || !_usb.IsOpen) return false;
+        return SendFrameBytes(rgb565);
+    }
+
+    /// <summary>Waits for the next 100 ms slot measured from <paramref name="startTicks"/>.</summary>
+    public void WaitForNextFrame(long startTicks) => Pace(startTicks);
+
+    /// <summary>
+    /// Wire shape (live-verified with the real L122 module and libusb tracing):
+    /// the 13-byte header packet and pixel data are TWO separate bulk transfers;
+    /// the firmware rejects a fused header+pixel write.
+    /// </summary>
+    private bool SendFrameBytes(byte[] frame)
     {
         if (!_usb.IsOpen) return false;
-        if (rgb24.Length != Width * Height * 3) return false;
 
-        var packet = _framePacket;
-        int dst = FrameHeader.Length;
-        for (int i = 0; i < rgb24.Length; i += 3)
-        {
-            ushort rgb565 = (ushort)(((rgb24[i] & 0xF8) << 8)        // RRRRR---
-                                     | ((rgb24[i + 1] & 0xFC) << 3) // GGGGGG--
-                                     | (rgb24[i + 2] >> 3));        // BBBBB
-            packet[dst++] = (byte)(rgb565 & 0xFF);
-            packet[dst++] = (byte)(rgb565 >> 8);
-        }
-
-        long start = Stopwatch.GetTimestamp();
-        bool sent = _usb.Write(WinUsbDevice.BulkOutPipe, FrameHeader, 0, FrameHeader.Length)          // transfer 1: command header
-                 && _usb.Write(WinUsbDevice.BulkOutPipe, packet, FrameHeader.Length, FrameBufferLen); // transfer 2: 153,600 B RGB565
-
-        Pace(start);   // holds the send-to-send cadence — call sites must NOT sleep
-        return sent;
+        return _usb.Write(WinUsbDevice.BulkOutPipe, FrameHeader, 0, FrameHeader.Length) // transfer 1: command header
+            && _usb.Write(WinUsbDevice.BulkOutPipe, frame, 0, FrameBufferLen);           // transfer 2: RGB565 pixels
     }
 
     /// <summary>

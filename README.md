@@ -9,28 +9,28 @@ GUI) with just what a DeepCool **LM360** cooler display actually needs:
 * 320×240 monitor page streamed live to the cooler screen at **~10 fps** over
   **WinUSB** bulk writes (no libusb — the in-box driver is enough)
 
-No wallpaper engine, no overlay 3D engine, no giant GUI suite — the whole
-surface is one hand-authored **1-bit dashboard** (pure black/white, dithered
-rings, comet marker, animated wave tank for RAM), rendered pixel-perfect in an
-offscreen WebView2 at exactly 320×240 and pushed to the panel. A static 1-bit
-splash (bordered card, white K centered) covers the first ten seconds until
-the dashboard is healthy — and would stay on the panel if WebView2 were ever
-unavailable — so it never goes blank. The goal: **low CPU, small memory
-footprint**.
+No wallpaper engine, no overlay 3D engine, no browser runtime, no giant GUI
+suite — the whole surface is one hand-authored **1-bit dashboard** (pure
+black/white, dithered rings with session peak ticks, comet markers, alert
+borders, and a dual-layer wave tank that sloshes on RAM jumps), drawn natively
+at exactly 320×240. It renders at up to 4 fps into a cached RGB565 frame; the
+panel's 10 fps watchdog stream reuses those bytes without redrawing or
+converting pixels. A static 1-bit splash (bordered card, white K centered)
+covers the first ten seconds and is also converted only once. The goal:
+**distinctive visuals with the minimum practical CPU and RAM footprint**.
 
 ![The 1-bit dashboard, exactly as pushed to the panel](docs/dashboard.png)
 *Panel-exact render (320×240, shown at ×3).*
 
 ## Install
 
-**One file is all you need** — a single ~28 MB `Kryox.exe`, downloadable from
+**One file is all you need** — a single ~3.4 MB `Kryox.exe`, downloadable from
 the [Releases](https://github.com/iminomoto/Kryox/releases) page.
 
 ### Requirements
 
 * Windows 10 (build 19041 or later) or Windows 11, 64-bit
 * [.NET 8 Desktop Runtime](https://dotnet.microsoft.com/en-us/download/dotnet/8.0) (x64) — the exe is framework-dependent
-* WebView2 Runtime — preinstalled on Windows 11 and up-to-date Windows 10; the evergreen installer is offered automatically if missing
 * the DeepCool LM360 panel (internal USB header)
 
 Double-click it anywhere:
@@ -49,8 +49,8 @@ running, and an instant self-update when it is not.
 WinUSB interface, and DeepCreative streams your panels every ~300 ms on its own.
 
 Tray icon options: zen mode (the firmware's own zen screen shows the live CPU
-temp; while it is on, the dashboard's browser is unloaded — near-zero CPU/RAM),
-brightness ± (one step per click — the firmware debounces), "Start with
+temp; while it is on, the native dashboard renderer is released — near-zero
+CPU/RAM), brightness ± (one step per click — the firmware debounces), "Start with
 Windows" (silent scheduled task), and Exit. While running, the panel is
 continuously refreshed; leaving one final frame is not possible — the panel
 blanks ~½ s after the stream stops (firmware watchdog).
@@ -62,7 +62,7 @@ To uninstall: tray → Exit, then `schtasks /Delete /TN Kryox /F` and delete the
 
 ```powershell
 dotnet build src\Kryox\Kryox.csproj -c Release
-.\src\Kryox\bin\Release\net8.0-windows10.0.19041.0\Kryox.exe    # dev run — set KRYOX_NODEPLOY=1 to skip self-install
+.\src\Kryox\bin\Release\net8.0-windows\Kryox.exe    # dev run — set KRYOX_NODEPLOY=1 to skip self-install
 
 dotnet publish src\Kryox\Kryox.csproj -c Release -r win-x64 --self-contained false `
   -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
@@ -90,31 +90,29 @@ results: [`docs/PROTOCOL.md`](docs/PROTOCOL.md).
 | `WinUsbDevice.cs` | Zero-dependency WinUSB client (VID `0x3633` / PID `0x0026`) |
 | `Lm360Display.cs` | Wire protocol: header + RGB565 frames, brightness/zen |
 | `Sensors.cs` | CPU/GPU temp via LibreHardwareMonitor + RAM load/used/total via Win32 |
-| `SplashFrame.cs` | 1-bit splash: white K centered on the card, 10 s hold, last resort if WebView2 fails |
-| `Web\dashboard-1bit.html` | The 1-bit dashboard design (embedded, captured via WebDashboard) |
-| `WebDashboard.cs` | Offscreen WebView2 host: captures the HTML dashboard at 320×240 |
+| `SplashFrame.cs` | 1-bit splash rendered and converted to RGB565 once at startup |
+| `DashboardRenderer.cs` | Native 1-bit dashboard: rings, peak ticks, alerts, type, wave tank, slosh at ≤4 fps |
 | `TrayContext.cs` | Tray host: ~10 fps paced stream thread, 1 Hz sampling, zen/brightness panel controls |
 | `Autostart.cs` | schtasks ONLOGON boot task, highest privileges (elevation-friendly) |
 | `Program.cs` | Entry point + self-installer: copies to `%LOCALAPPDATA%\Kryox\app`, registers the boot task, starts the installed copy |
 
-## Test harness
+## Performance
 
-```powershell
-dotnet build src\KryoxTest\KryoxTest.csproj -c Release
-.\src\KryoxTest\bin\Release\net8.0-windows10.0.19041.0\KryoxTest.exe
-```
-
-Streams the same monitor page from the console for 40 s (WYSIWYG proof of the
-rendering stack without the tray UI). Log and preview images land in
-`%TEMP%\Kryox` — nothing is written into the repo.
+The native renderer and simplified Windows target substantially reduced the
+footprint: **38% lower renderer working set, 67% lower renderer CPU, and an 88%
+smaller single-file executable** in the local before/after comparison. Sensor
+sampling runs after each frame send inside the 100 ms watchdog slack, keeping
+the measured 60 s frame gap at **111.7 ms max** (no gaps ≥ 200 ms). See
+[`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) for measurements and methodology,
+and [`CHANGELOG.md`](CHANGELOG.md) for the full v1.0.0 release notes.
 
 ## Credits
 
 * Display protocol reverse-engineering references the open-source
   [daedlock/deepcool-lm](https://github.com/daedlock/deepcool-lm) driver (MIT)
   and was completed via REA/Ghidra decompilation of DeepCreative's `index.node`.
-* The 1-bit dashboard design (`src\Kryox\Web\dashboard-1bit.html`) was
-  hand-authored in this project.
+* The 1-bit dashboard was hand-authored in this project and is rendered
+  natively by `src\Kryox\DashboardRenderer.cs`.
 * Sensor readings via [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) (MPL-2.0).
 
 ## License

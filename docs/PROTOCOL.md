@@ -65,9 +65,17 @@ the frame header itself wakes and drives the panel.
 5. Repeat continuously. **Cadence must be ≲300 ms** (DeepCreative streams every
    ~300 ms; the firmware watchdog blanks the panel when frames stop).
    This app paces send-to-send at 100 ms (~10 fps effective with the stock 15.6 ms
-   timer tick). The dashboard page is captured only ~4x per second, so nothing
-   visible is lost, the system timer resolution is left untouched (pure Sleep
-   pacing, no busy-spin). Sensor sampling stays at 1 Hz inside the loop.
+   timer tick). The native dashboard renders at up to 4x per second and caches
+   RGB565 bytes, so watchdog re-sends do no drawing or RGB888 conversion. The
+   system timer resolution is left untouched (pure Sleep pacing, no busy-spin).
+   Sensor sampling stays at 1 Hz, but runs *after* each frame send inside the
+   100 ms slack window, so LibreHardwareMonitor's ~70 ms update never stretches
+   the gap between frames. Measured 60 s send gaps: avg 99.9 ms, p95 110.5 ms,
+   max 111.7 ms, zero gaps ≥ 200 ms (before this scheduling change: p95
+   171.2 ms, max 191.1 ms). Kryox has no fallback or default dashboard of its
+   own: it streams only the 10 s startup splash and the single native dashboard.
+   Any other screen that flashes briefly is the panel firmware's built-in
+   fallback after frames stall past its watchdog window.
 
 The "two separate transfers" shape matters: L122.node and daedlock both issue
 the header and the pixel data as two distinct host writes, and a fused single

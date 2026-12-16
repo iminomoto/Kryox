@@ -1,5 +1,7 @@
 using System;
+using System.Diagnostics;
 using System.Drawing;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows.Forms;
 
@@ -11,17 +13,19 @@ namespace Kryox;
 /// 1 Hz. The panel firmware drops rendering when frames stop arriving, so the
 /// frame stream is continuous while running.
 ///
-/// Rendering: one design only — the embedded 1-bit HTML dashboard in an
-/// offscreen WebView2. The static 1-bit splash (white K centered) holds for
-/// 10 seconds on every launch, keeps the panel alive if the dashboard lags,
-/// and would remain on it if WebView2 ever failed, so the panel never blanks.
+/// Rendering: one design only — a native 1-bit dashboard rendered at 4 fps into
+/// a cached RGB565 frame. The static 1-bit splash (white K centered) holds for
+/// 10 seconds on every launch. Both paths send panel-ready pixels directly, so
+/// the 10 fps watchdog stream performs no drawing or pixel conversion. The 1 Hz
+/// LibreHardwareMonitor sample runs after each frame send, inside the watchdog
+/// slack, so its ~70 ms cost never delays the frame stream.
 /// </summary>
 public sealed class TrayContext : ApplicationContext
 {
     private readonly NotifyIcon _tray;
     private readonly Lm360Display _display = new();
     private readonly Sensors _sensors = new();
-    private WebDashboard? _dash = new();
+    private DashboardRenderer? _dash;
 
     private readonly ToolStripMenuItem _btnZen;
     private readonly ToolStripMenuItem _btnAutostart;
@@ -31,9 +35,11 @@ public sealed class TrayContext : ApplicationContext
         System.Reflection.Assembly.GetEntryAssembly()?.GetName().Version is { } v
             ? $"v{v.Major}.{v.Minor}.{v.Build}" : "";
 
-    /// <summary>Guaranteed splash hold on every launch (mirrors SplashFrame.HoldDurationMs).</summary>
-    private static readonly TimeSpan SplashHold = TimeSpan.FromMilliseconds(SplashFrame.HoldDurationMs);
-    private readonly DateTime _boot = DateTime.UtcNow;
+    /// <summary>Splash hold starts on the first successful panel connection.</summary>
+    private static readonly long SplashHoldTicks = Stopwatch.Frequency * SplashFrame.HoldDurationMs / 1000;
+    private long _streamStarted;
+    private string? _status;
+    private int _brightnessDirection;
 
     private volatile bool _zen;
 
@@ -61,15 +67,13 @@ public sealed class TrayContext : ApplicationContext
         {
             // Only flip the flag here. The stream thread owns the display,
             // sensors and dashboard, and applies the transition on its own
-            // thread within ~0.5 s. (v0.2.7: touching shared state from menu
-            // clicks raced the stream thread and could take the app down via
-            // the WinForms error dialog.)
+            // thread within ~0.5 s, so menu clicks never race shared state.
             _zen = !_zen;
             UpdateZenUi();
         });
 
-        menu.Items.Add("Brightness +", image: null, (_, _) => { if (_display.IsConnected) _display.BrightnessUp(); });
-        menu.Items.Add("Brightness −", image: null, (_, _) => { if (_display.IsConnected) _display.BrightnessDown(); });
+        menu.Items.Add("Brightness +", image: null, (_, _) => Interlocked.Exchange(ref _brightnessDirection, 1));
+        menu.Items.Add("Brightness −", image: null, (_, _) => Interlocked.Exchange(ref _brightnessDirection, -1));
 
         _btnAutostart = (ToolStripMenuItem)menu.Items.Add("Start with Windows", image: null, (_, _) =>
         {
@@ -98,7 +102,7 @@ public sealed class TrayContext : ApplicationContext
 
     private void StreamLoop()
     {
-        var lastSample = DateTime.MinValue;
+        long lastSample = -1;
 
         while (_running)
         {
@@ -107,93 +111,123 @@ public sealed class TrayContext : ApplicationContext
                 if (!_display.IsConnected && !_display.TryConnect())
                 {
                     SetTrayText("LM360 not found");
+                    Thread.Sleep(1000);   // no device: idle instead of spinning through SetupAPI
+                    continue;
                 }
-                else
-                {
-                    // Zen transitions happen HERE, on the stream thread — the
-                    // UI thread only flips the _zen flag. (v0.2.7: touching
-                    // the sensors/display/dashboard from menu clicks raced
-                    // this thread and could take the app down.)
-                    if (_zen != _zenApplied)
-                    {
-                        _zenApplied = _zen;
-                        if (_zen)
-                        {
-                            // entering zen: instant ZEN <temp>°, then the
-                            // dashboard's whole WebView2 browser is unloaded —
-                            // ~zero CPU and a fraction of RAM while it lasts
-                            _sensors.Sample();
-                            lastSample = DateTime.Now;
-                            _display.SendZenIdle(Math.Max(0, (int)Math.Round(_sensors.CpuTempC)));
-                            try { _dash?.Dispose(); } catch { }
-                            _dash = null;
-                        }
-                        // leaving zen: the dashboard is recreated below
-                    }
 
+                long now = Stopwatch.GetTimestamp();
+                if (_streamStarted == 0) _streamStarted = now;
+
+                // All USB operations—including brightness—belong to this thread,
+                // so a command can never split the header/pixel frame pair.
+                int brightness = Interlocked.Exchange(ref _brightnessDirection, 0);
+                if (brightness > 0) _display.BrightnessUp();
+                else if (brightness < 0) _display.BrightnessDown();
+
+                if (_zen != _zenApplied)
+                {
+                    _zenApplied = _zen;
                     if (_zen)
                     {
-                        // zen mode: the firmware renders its own screen; the
-                        // browser is gone and no frames flow. The zen screen
-                        // must be fed fast: live-verified, ~30 s cadence lets
-                        // it time out and the panel reboots (boot animation),
-                        // while a 1 s feed of the live value holds clean — so
-                        // sample + push every 1 s (same-value rewrites are
-                        // in-place and invisible).
-                        SetTrayText("zen mode");
-
-                        if ((DateTime.Now - lastSample).TotalMilliseconds >= 1000)
+                        _sensors.Sample();
+                        lastSample = now;
+                        bool sent = SendZenTemperature();
+                        try { _dash?.Dispose(); } catch { }
+                        _dash = null;
+                        if (!sent)
                         {
-                            _sensors.Sample();
-                            lastSample = DateTime.Now;
-                            _display.SendZenIdle(Math.Max(0, (int)Math.Round(_sensors.CpuTempC)));
+                            Thread.Sleep(1000);
+                            continue;
                         }
-
-                        Thread.Sleep(500);   // no frame pacing here — keep the loop quiet
-                    }
-                    else
-                    {
-                        // fresh dashboard after zen (or a failed earlier boot)
-                        if (_dash is null) _dash = new WebDashboard();
-
-                        bool inBeat = DateTime.UtcNow - _boot < SplashHold;
-
-                        var dash = _dash;
-                        SetTrayText(dash is { Healthy: true } ? "1-bit dashboard" : "starting");
-
-                        // sensor refresh ~1 Hz
-                        if ((DateTime.Now - lastSample).TotalMilliseconds >= 1000)
-                        {
-                            _sensors.Sample();
-                            lastSample = DateTime.Now;
-                            dash?.Push(_sensors.CpuTempC, _sensors.GpuTempC,
-                                       _sensors.RamLoadPct, _sensors.RamUsedGB, _sensors.RamTotalGB);
-                        }
-
-                        // splash: hold the centered K for 10 s, then dashboard frames.
-                        // The splash also covers warmup/failure, so the panel never blanks.
-                        var frame = !inBeat ? dash?.LatestFrame : null;
-                        _display.SendRgbFrame(frame ?? SplashFrame.Frame);
                     }
                 }
+
+                if (_zen)
+                {
+                    SetTrayText("zen mode");
+                    now = Stopwatch.GetTimestamp();
+                    if (lastSample < 0 || now - lastSample >= Stopwatch.Frequency)
+                    {
+                        _sensors.Sample();
+                        lastSample = now;
+                        if (!SendZenTemperature())
+                        {
+                            Thread.Sleep(1000);
+                            continue;
+                        }
+                    }
+
+                    Thread.Sleep(500);
+                    continue;
+                }
+
+                // Create lazily so a missing panel costs no renderer memory.
+                // Seed cached values immediately to avoid a zero/default flash after Zen.
+                if (_dash is null)
+                {
+                    _dash = new DashboardRenderer();
+                    _dash.Push(_sensors.CpuTempC, _sensors.GpuTempC,
+                               _sensors.RamLoadPct, _sensors.RamUsedGB, _sensors.RamTotalGB,
+                               immediate: true);
+                }
+
+                var dash = _dash;
+                SetTrayText("1-bit dashboard");
+                now = Stopwatch.GetTimestamp();
+
+                // Render at 4 fps on this thread; watchdog re-sends at 10 fps
+                // reuse the same RGB565 bytes without any rendering work.
+                bool inBeat = now - _streamStarted < SplashHoldTicks;
+                byte[] frame = inBeat ? SplashFrame.Frame565 : dash.Render();
+                if (!_display.SendRgb565FrameUnpaced(frame, out long frameStart))
+                {
+                    _display.Disconnect();
+                    SetTrayText("display write failed");
+                    Thread.Sleep(1000);
+                    continue;
+                }
+
+                // Sensor sampling takes ~70 ms in LibreHardwareMonitor. Run it
+                // AFTER the frame is on the wire, inside the 100 ms watchdog
+                // slack, so it never adds to the gap between panel frames.
+                now = Stopwatch.GetTimestamp();
+                if (lastSample < 0 || now - lastSample >= Stopwatch.Frequency)
+                {
+                    _sensors.Sample();
+                    lastSample = now;
+                    dash.Push(_sensors.CpuTempC, _sensors.GpuTempC,
+                              _sensors.RamLoadPct, _sensors.RamUsedGB, _sensors.RamTotalGB);
+                }
+
+                _display.WaitForNextFrame(frameStart);
             }
             catch
             {
-                // survive transient USB hiccups; reconnect happens on the next pass
                 try { _display.Disconnect(); } catch { }
+                Thread.Sleep(1000);   // reconnect without a failure-driven busy loop
             }
-
-            // SendRgbFrame paces itself to the target frame period — no outer sleep
         }
+    }
+
+    private bool SendZenTemperature()
+    {
+        int temperature = Math.Max(0, (int)Math.Round(_sensors.CpuTempC, 0, MidpointRounding.AwayFromZero));
+        if (_display.SendZenIdle(temperature)) return true;
+
+        _display.Disconnect();
+        SetTrayText("display write failed");
+        return false;
     }
 
     private void SetTrayText(string text)
     {
-        text = $"Kryox {Version} — {text}";
-        if (_tray.Text != text)
+        if (_status == text) return;
+        try
         {
-            try { _tray.Text = text; } catch { }
+            _tray.Text = $"Kryox {Version} — {text}";
+            _status = text;
         }
+        catch { }
     }
 
     private void UpdateZenUi() => _btnZen.Checked = _zen;
@@ -228,6 +262,18 @@ public sealed class TrayContext : ApplicationContext
         using var bmp = new Bitmap(16, 16);
         using var g = Graphics.FromImage(bmp);
         g.Clear(Color.FromArgb(0, 150, 150));
-        return Icon.FromHandle(bmp.GetHicon());
+        IntPtr handle = bmp.GetHicon();
+        try
+        {
+            using var icon = Icon.FromHandle(handle);
+            return (Icon)icon.Clone();
+        }
+        finally
+        {
+            DestroyIcon(handle);
+        }
     }
+
+    [DllImport("user32.dll")]
+    private static extern bool DestroyIcon(IntPtr hIcon);
 }
