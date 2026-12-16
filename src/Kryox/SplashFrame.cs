@@ -13,7 +13,7 @@ namespace Kryox;
 ///
 /// Pure #000/#fff in the dashboard's design language: rounded 1px border card,
 /// the user's pixel-K mark. Pre-rendered once at type load — zero allocations
-/// per frame at runtime, and the preview renders the exact panel buffer.
+/// per frame at runtime.
 /// </summary>
 public static class SplashFrame
 {

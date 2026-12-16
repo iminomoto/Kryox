@@ -1,4 +1,4 @@
-# LM-Serie LCD Protocol (LM240 / LM360 / LM420)
+# LM-Series LCD Protocol (LM240 / LM360 / LM420)
 
 Fully reverse-engineered from DeepCreative's native module (`resources/app.asar.unpacked/resources/L122/index.node`,
 decompiled with Ghidra via REA) and **live-verified against the physical LM360**.
@@ -50,7 +50,7 @@ Hand-verified against two independent captures:
 | changeMode | `07 <mode>` | `FUN_18000bcf0`; mode `0` = "Digital mode" per UI bundle; write + bulk-read 512 B response (10 s timeout), replies "change_mode_success"/"change_mode_fail" |
 | updateArguments (numeric) | `03 <int lo> <int hi> <frac u8>` | `FUN_18000c5b0`; double with 2 decimals, write-only |
 
-**There is no init packet.** The earlier `AA 01 00 09 09 91` assumption is wrong —
+**There is no init packet.** The earlier `AA 01 00 09 29 91` assumption is wrong —
 the frame header itself wakes and drives the panel.
 
 ## Frame flow (verified end-to-end, 29 JS frames + final C# stream)
